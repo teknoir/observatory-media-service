@@ -1,19 +1,24 @@
 const express = require('express');
 const { Storage } = require("@google-cloud/storage");
 const logger = require('../../helpers/logger');
+const { isSafeRelativeGcsPath } = require('../../helpers/path_guard');
 
 const router = express.Router();
 
-router.get(/^\/json\/([a-zA-Z:/0-9._-]*.json)/, async function (req, res) {
+router.get(/^\/json\/([a-zA-Z:/0-9._-]*\.json)$/, async function (req, res) {
     // get annotation file metadata and size
-    let annotationsPath = req.params[0];
+    const annotationsPath = req.params[0];
+    if (!isSafeRelativeGcsPath(annotationsPath)) {
+        return res.status(400).send("Invalid file path");
+    }
+
     try {
-        const storage = new Storage({projectId: process.env.GOOGLE_CLOUD_PROJECT});
+        const storage = new Storage({ projectId: process.env.GOOGLE_CLOUD_PROJECT });
         const bucket = storage.bucket(process.env.GCLOUD_STORAGE_BUCKET);
         const remoteFile = bucket.file(annotationsPath);
-        const [metadata] = await remoteFile.getMetadata()
-        if (metadata.contentType != 'application/json') {
-            res.status(400).send("This service only serves content that is application/json for now");
+        const [metadata] = await remoteFile.getMetadata();
+        if (metadata.contentType !== 'application/json') {
+            return res.status(400).send("This service only serves content that is application/json for now");
         }
 
         // Create headers
@@ -46,7 +51,9 @@ router.get(/^\/json\/([a-zA-Z:/0-9._-]*.json)/, async function (req, res) {
         annotationsStream.pipe(res);
     } catch (err) {
         logger.error(err);
-        res.status(404).send(`File not found ${err}`);
+        if (!res.headersSent) {
+            return res.status(404).send("File not found");
+        }
     }
 });
 

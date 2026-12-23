@@ -1,14 +1,18 @@
-FROM node:21-slim
+FROM node:22-slim
 
 WORKDIR /usr/src/app
 
-COPY . .
+# Install FFmpeg with libfreetype support and clean apt cache
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ffmpeg && \
+    rm -rf /var/lib/apt/lists/*
 
-# Install FFmpeg with libfreetype support
-RUN apt-get update && apt-get install -y ffmpeg
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev && npm cache clean --force
 
-RUN npm install
+COPY --chown=node:node . .
 
+USER node
 
 EXPOSE 8000
 

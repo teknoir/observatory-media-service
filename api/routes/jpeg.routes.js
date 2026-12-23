@@ -1,18 +1,23 @@
 const express = require('express');
 const { Storage } = require("@google-cloud/storage");
 const logger = require('../../helpers/logger');
+const { isSafeRelativeGcsPath } = require('../../helpers/path_guard');
 
 const router = express.Router();
 
-router.get(/^\/jpeg\/([a-zA-Z:/0-9._-]*.(jpeg|jpg))/, async function (req, res) {
-    let imagePath = req.params[0];
+router.get(/^\/jpeg\/([a-zA-Z:/0-9._-]*\.(?:jpeg|jpg))$/, async function (req, res) {
+    const imagePath = req.params[0];
+    if (!isSafeRelativeGcsPath(imagePath)) {
+        return res.status(400).send("Invalid file path");
+    }
+
     try {
-        const storage = new Storage({projectId: process.env.GOOGLE_CLOUD_PROJECT});
+        const storage = new Storage({ projectId: process.env.GOOGLE_CLOUD_PROJECT });
         const bucket = storage.bucket(process.env.GCLOUD_STORAGE_BUCKET);
         const remoteFile = bucket.file(imagePath);
-        const [metadata] = await remoteFile.getMetadata()
-        if (metadata.contentType != 'image/jpeg') {
-            res.status(400).send("This service only serves content that is image/jpeg for now");
+        const [metadata] = await remoteFile.getMetadata();
+        if (metadata.contentType !== 'image/jpeg') {
+            return res.status(400).send("This service only serves content that is image/jpeg for now");
         }
 
         // Create headers
@@ -45,7 +50,9 @@ router.get(/^\/jpeg\/([a-zA-Z:/0-9._-]*.(jpeg|jpg))/, async function (req, res) 
         imageStream.pipe(res);
     } catch (err) {
         logger.error(err);
-        res.status(404).send(`File not found ${err}`);
+        if (!res.headersSent) {
+            return res.status(404).send("File not found");
+        }
     }
 });
 
