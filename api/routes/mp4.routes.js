@@ -5,23 +5,72 @@ const { DateTime } = require('luxon');
 const { PassThrough } = require('stream');
 const { MP4BufferingStream } = require('../../helpers/mp_buffering_stream');
 const logger = require('../../helpers/logger');
+const { isSafeRelativeGcsPath } = require('../../helpers/path_guard');
 const { query, validationResult } = require('express-validator');
 
 const router = express.Router();
 
 const isDebug = (process.env.LOG_LEVEL || '').toLowerCase() === 'debug';
+const SAFE_DRAWTEXT_LABEL_RE = /^[A-Za-z0-9 _.-]*$/;
 
-router.get(/^\/mp4\/([a-zA-Z:/0-9._-]*.mp4)/, async function (req, res) {
+function getMaxConcurrentFfmpeg() {
+    const parsed = parseInt(process.env.MAX_CONCURRENT_FFMPEG || '4', 10);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 4;
+}
+
+let activeFfmpegJobs = 0;
+
+function getActiveFfmpegJobs() {
+    return activeFfmpegJobs;
+}
+
+function buildDrawtextFilter({ location, camera, startTimestampMs, offset }) {
+    const locationY = location ? 10 : null;
+    const cameraY = camera ? (location ? 48 : 10) : null;
+    const timestampY = (location || camera) ? (camera ? 86 : 48) : 10;
+
+    return (
+        (location
+            ? `drawtext=expansion=none:text='${location}'` +
+              `:x=10:y=${locationY}:fontsize=24:fontcolor=white` +
+              `:box=1:boxcolor=black@0.5:boxborderw=10,`
+            : '') +
+        (camera
+            ? `drawtext=expansion=none:text='${camera}'` +
+              `:x=10:y=${cameraY}:fontsize=24:fontcolor=white` +
+              `:box=1:boxcolor=black@0.5:boxborderw=10,`
+            : '') +
+        `drawtext=` +
+        `expansion=strftime` +
+        `:basetime=${startTimestampMs * 1000}` +
+        `:text='%Y-%m-%d %H\\:%M\\:%S ${offset}'` +
+        `:x=10:y=${timestampY}` +
+        `:fontcolor=white` +
+        `:box=1:boxcolor=black@0.5:boxborderw=10` +
+        `:fontsize=24`
+    );
+}
+
+router.get(/^\/mp4\/([a-zA-Z:/0-9._-]*\.mp4)$/, async function (req, res) {
     // Ensure there is a range given for the video (that it is being streamed)
     const range = req.headers.range;
     if (!range) {
         logger.warn("Range header missing");
-        res.status(400).send("Requires Range header");
-        return;
+        return res.status(400).send("Requires Range header");
+    }
+
+    const rangeMatch = /^bytes=(\d+)-(\d*)$/.exec(String(range).trim());
+    if (!rangeMatch) {
+        logger.warn("Invalid Range header");
+        return res.status(416).send("Invalid Range header");
     }
 
     // get video metadata and size
-    let videoPath = req.params[0];
+    const videoPath = req.params[0];
+    if (!isSafeRelativeGcsPath(videoPath)) {
+        return res.status(400).send("Invalid file path");
+    }
+
     try {
         const storage = new Storage({
             projectId: process.env.GOOGLE_CLOUD_PROJECT,
@@ -29,17 +78,24 @@ router.get(/^\/mp4\/([a-zA-Z:/0-9._-]*.mp4)/, async function (req, res) {
         });
         const bucket = storage.bucket(process.env.GCLOUD_STORAGE_BUCKET);
         const remoteFile = bucket.file(videoPath);
-        const [metadata] = await remoteFile.getMetadata()
-        if (metadata.contentType != 'video/mp4') {
-            res.status(400).send("This service only serves content that is video/mp4 for now");
+        const [metadata] = await remoteFile.getMetadata();
+        if (metadata.contentType !== 'video/mp4') {
+            return res.status(400).send("This service only serves content that is video/mp4 for now");
         }
-        const videoSize = metadata.size;
+        const videoSize = Number(metadata.size);
+        if (!Number.isFinite(videoSize) || videoSize <= 0) {
+            return res.status(404).send("File not found");
+        }
 
-        // Parse Range
-        // Example: "bytes=32324-"
+        // Parse Range (e.g. "bytes=32324-" or "bytes=0-1023")
         const CHUNK_SIZE = 10 ** 6; // 1MB
-        const start = Number(range.replace(/\D/g, ""));
-        const end = Math.min(start + CHUNK_SIZE, videoSize - 1);
+        const start = Number(rangeMatch[1]);
+        const requestedEnd = rangeMatch[2] ? Number(rangeMatch[2]) : start + CHUNK_SIZE;
+        if (start >= videoSize || requestedEnd < start) {
+            res.setHeader("Content-Range", `bytes */${videoSize}`);
+            return res.status(416).send("Range Not Satisfiable");
+        }
+        const end = Math.min(requestedEnd, start + CHUNK_SIZE, videoSize - 1);
 
         // Create headers
         const contentLength = end - start + 1;
@@ -75,7 +131,9 @@ router.get(/^\/mp4\/([a-zA-Z:/0-9._-]*.mp4)/, async function (req, res) {
         videoStream.pipe(res);
     } catch (err) {
         logger.error(err);
-        res.status(404).send(`File not found ${err}`);
+        if (!res.headersSent) {
+            return res.status(404).send("File not found");
+        }
     }
 });
 
@@ -100,14 +158,14 @@ const annotatedMp4Validation = [
     query('location')
         .optional()
         .isLength({ max: 50 }).withMessage('Location parameter too long (max 50 characters)')
-        .escape(), // Escape HTML entities to prevent XSS
+        .matches(SAFE_DRAWTEXT_LABEL_RE).withMessage('Location contains disallowed characters'),
     query('camera')
         .optional()
         .isLength({ max: 50 }).withMessage('Camera parameter too long (max 50 characters)')
-        .escape() // Escape HTML entities to prevent XSS
+        .matches(SAFE_DRAWTEXT_LABEL_RE).withMessage('Camera contains disallowed characters')
 ];
 
-router.get(/^\/annotated\/mp4\/([a-zA-Z:/0-9._-]*.mp4)/, annotatedMp4Validation, async function (req, res) {
+router.get(/^\/annotated\/mp4\/([a-zA-Z:/0-9._-]*\.mp4)$/, annotatedMp4Validation, async function (req, res) {
     // Check validation results
     const errors = validationResult(req);
     if (!errors.isEmpty()) {
@@ -115,9 +173,27 @@ router.get(/^\/annotated\/mp4\/([a-zA-Z:/0-9._-]*.mp4)/, annotatedMp4Validation,
     }
 
     const videoPath = req.params[0];
+    if (!isSafeRelativeGcsPath(videoPath)) {
+        return res.status(400).send("Invalid file path");
+    }
+
     const { timestamp, timezone, location, camera } = req.query;
 
     logger.info(`Requesting annotated video ${videoPath} at ${timestamp} (${timezone || 'UTC'}, location: ${location}, camera: ${camera})`);
+
+    if (activeFfmpegJobs >= getMaxConcurrentFfmpeg()) {
+        logger.warn(`Rejecting annotated video request: concurrency limit (${getMaxConcurrentFfmpeg()}) reached`);
+        return res.status(503).send("Video processing busy, please retry later");
+    }
+
+    activeFfmpegJobs += 1;
+    let slotReleased = false;
+    const releaseSlot = () => {
+        if (!slotReleased) {
+            slotReleased = true;
+            activeFfmpegJobs = Math.max(0, activeFfmpegJobs - 1);
+        }
+    };
 
     try {
         const storage = new Storage({
@@ -130,6 +206,7 @@ router.get(/^\/annotated\/mp4\/([a-zA-Z:/0-9._-]*.mp4)/, annotatedMp4Validation,
         // Check if the file exists and get metadata
         const [metadata] = await remoteFile.getMetadata();
         if (metadata.contentType !== 'video/mp4') {
+            releaseSlot();
             return res.status(400).send("This service only serves content that is video/mp4 for now");
         }
 
@@ -162,6 +239,7 @@ router.get(/^\/annotated\/mp4\/([a-zA-Z:/0-9._-]*.mp4)/, annotatedMp4Validation,
         // Create placeholder for clearAllTimeouts function
         // that is defined later to avoid hoisting issues
         let clearAllTimeouts = () => {};
+        let ffmpeg;
 
         // Function to cleanup pipeline
         const cleanupPipeline = () => {
@@ -172,13 +250,14 @@ router.get(/^\/annotated\/mp4\/([a-zA-Z:/0-9._-]*.mp4)/, annotatedMp4Validation,
             if (ffmpeg && !ffmpeg.killed) {
                 ffmpeg.kill('SIGKILL');
             }
+            releaseSlot();
         };
 
         // Function to handle timeout
         const handleTimeout = (reason) => {
             logger.error(`Stream timeout: ${reason}`);
             if (!res.headersSent) {
-                res.status(504).send(`Stream timeout: ${reason}`);
+                res.status(504).send("Stream timeout");
             } else {
                 res.destroy(); // Force close the connection
             }
@@ -218,51 +297,37 @@ router.get(/^\/annotated\/mp4\/([a-zA-Z:/0-9._-]*.mp4)/, annotatedMp4Validation,
             clearAllTimeouts();
         });
 
-        const fileName = videoPath.split('/').pop();
+        const safeFileName = (videoPath.split('/').pop() || 'video.mp4').replace(/[^A-Za-z0-9._-]/g, '_');
 
         // Set response headers for streaming
         res.writeHead(200, {
             "Content-Type": "video/mp4",
-            "Content-Disposition": `attachment; filename="annotated_${fileName}"`,
+            "Content-Disposition": `attachment; filename="annotated_${safeFileName}"`,
         });
 
-        const locationY = location ? 10 : null;
-        const cameraY = camera ? (location ? 48 : 10) : null;
-        const timestampY = (location || camera) ? (camera ? 86 : 48) : 10;
+        const filterGraph = buildDrawtextFilter({
+            location,
+            camera,
+            startTimestampMs,
+            offset,
+        });
 
-        const ffmpeg = spawn('ffmpeg', [
+        ffmpeg = spawn('ffmpeg', [
             '-i', 'pipe:0', // Input from stdin
-            '-vf', (location ?
-                        `drawtext=text='${location}'` +
-                            `:x=10:y=${locationY}:fontsize=24:fontcolor=white` +
-                            `:box=1:boxcolor=black@0.5:boxborderw=10,` :
-                        '') +
-                   (camera ?
-                        `drawtext=text='${camera}'` +
-                            `:x=10:y=${cameraY}:fontsize=24:fontcolor=white` +
-                            `:box=1:boxcolor=black@0.5:boxborderw=10,` :
-                        '') +
-                    `drawtext=` + 
-                        `expansion=` + 
-                            `strftime` + 
-                                `:basetime=${startTimestampMs * 1000}` +
-                                `:text='%Y-%m-%d %H\\:%M\\:%S ${offset}'` +
-                                `:x=10:y=${timestampY}` +
-                                `:fontcolor=white` + 
-                                `:box=1:boxcolor=black@0.5:boxborderw=10` +
-                                `:fontsize=24`, // Overlay filter
+            '-vf', filterGraph,
             '-c:v', 'libx264', // Re-encode video with H.264
             '-preset', 'ultrafast', // Use ultrafast preset for minimal latency
             '-c:a', 'copy', // Copy audio without re-encoding
             '-movflags', 'frag_keyframe+empty_moov', // Enable fragmented MP4 for non-seekable output
             '-f', 'mp4', // Output format
             'pipe:1', // Output to stdout
-        ], isDebug ?  { stdio: ['pipe', 'pipe', 'inherit'] } : {});
+        ], isDebug ? { stdio: ['pipe', 'pipe', 'inherit'] } : {});
 
         // Handle FFmpeg errors
         ffmpeg.on('error', (err) => {
             logger.error('FFmpeg error:', err);
             clearAllTimeouts();
+            releaseSlot();
             if (!res.headersSent) {
                 res.status(500).send("Error processing the video");
             }
@@ -273,13 +338,10 @@ router.get(/^\/annotated\/mp4\/([a-zA-Z:/0-9._-]*.mp4)/, annotatedMp4Validation,
         const bufferStreamToResponse = new PassThrough();
 
         if (isDebug) {
-            // for debugging purposes, log the flow of data through the buffers
-            // Add 'data' listener to monitor data flow (optional, for debugging)
             bufferStreamToFFmpeg.on('data', (chunk) => {
                 logger.debug(`Buffer to FFmpeg received ${chunk.length} bytes`);
             });
 
-            // Add 'drain' listener to handle backpressure (optional)
             bufferStreamToFFmpeg.on('drain', () => {
                 logger.debug('Buffer to FFmpeg drained');
             });
@@ -299,22 +361,22 @@ router.get(/^\/annotated\/mp4\/([a-zA-Z:/0-9._-]*.mp4)/, annotatedMp4Validation,
             clearAllTimeouts();
         });
 
-        videoStream.on('error', (err) => {
-            logger.error('Video stream error:', err);
-            clearAllTimeouts();
-            ffmpeg.kill();
+        videoStream.on('error', (streamErr) => {
+            logger.error('Video stream error:', streamErr);
+            if (!res.headersSent) {
+                res.status(500).send("Error reading the video file");
+            }
+            cleanupPipeline();
         });
 
         bufferStreamToFFmpeg.on('error', (err) => {
             logger.error('Buffer to FFmpeg error:', err);
-            clearAllTimeouts();
-            ffmpeg.kill();
+            cleanupPipeline();
         });
 
         bufferStreamToResponse.on('error', (err) => {
             logger.error('Buffer to Response error:', err);
-            clearAllTimeouts();
-            ffmpeg.kill();
+            cleanupPipeline();
         });
 
         ffmpeg.stdin.on('error', (err) => {
@@ -331,15 +393,6 @@ router.get(/^\/annotated\/mp4\/([a-zA-Z:/0-9._-]*.mp4)/, annotatedMp4Validation,
         // Pipe FFmpeg's stdout to the buffering stream, then to the response
         ffmpeg.stdout.pipe(bufferStreamToResponse).pipe(res);
 
-        // Handle video stream errors
-        videoStream.on('error', (streamErr) => {
-            logger.error('Video stream error:', streamErr);
-            if (!res.headersSent) {
-                res.status(500).send("Error reading the video file");
-            }
-            cleanupPipeline();
-        });
-
         // Handle client disconnects
         res.on('close', () => {
             logger.info('Client disconnected');
@@ -352,6 +405,7 @@ router.get(/^\/annotated\/mp4\/([a-zA-Z:/0-9._-]*.mp4)/, annotatedMp4Validation,
                 logger.error(`FFmpeg process exited with code ${code}`);
             }
             clearAllTimeouts();
+            releaseSlot();
         });
 
         // Handle response errors (e.g., EPIPE)
@@ -378,13 +432,19 @@ router.get(/^\/annotated\/mp4\/([a-zA-Z:/0-9._-]*.mp4)/, annotatedMp4Validation,
         res.on('finish', () => {
             process.removeListener('SIGINT', signalHandler);
             process.removeListener('SIGTERM', signalHandler);
+            releaseSlot();
         });
     } catch (err) {
+        releaseSlot();
         logger.error(err);
         if (!res.headersSent) {
-            res.status(500).send(`Error retrieving video: ${err.message}`);
+            return res.status(500).send("Error retrieving video");
         }
     }
 });
+
+router.buildDrawtextFilter = buildDrawtextFilter;
+router.getActiveFfmpegJobs = getActiveFfmpegJobs;
+router.SAFE_DRAWTEXT_LABEL_RE = SAFE_DRAWTEXT_LABEL_RE;
 
 module.exports = router;

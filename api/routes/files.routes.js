@@ -1,15 +1,35 @@
 const express = require('express');
 const { Storage } = require("@google-cloud/storage");
 const logger = require('../../helpers/logger');
+const { isAllowedFilesDirPath } = require('../../helpers/path_guard');
 
 const router = express.Router();
 
-router.post(/^\/files\/([a-zA-Z:/0-9._-]*)/, async function (req, res) {
-    let dirPath = req.params[0];
-    const { start, end, limit, pageToken } = req.body;
+const MAX_FILES_LIMIT = 1000;
 
-    if (start === undefined || end === undefined || limit === undefined) {
-        return res.status(400).send("Missing required parameters: start, end, or limit");
+router.post(/^\/files\/([a-zA-Z:/0-9._-]*)$/, async function (req, res) {
+    const dirPath = req.params[0].replace(/\/+$/, '');
+    if (!isAllowedFilesDirPath(dirPath)) {
+        return res.status(400).send("Invalid or disallowed directory path");
+    }
+
+    const { start, end, limit, pageToken } = req.body || {};
+
+    if (
+        typeof start !== 'string' ||
+        typeof end !== 'string' ||
+        limit === undefined
+    ) {
+        return res.status(400).send("Missing or invalid required parameters: start, end, or limit");
+    }
+
+    const parsedLimit = Number(limit);
+    if (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > MAX_FILES_LIMIT) {
+        return res.status(400).send(`limit must be an integer between 1 and ${MAX_FILES_LIMIT}`);
+    }
+
+    if (pageToken !== undefined && pageToken !== null && typeof pageToken !== 'string') {
+        return res.status(400).send("Invalid pageToken");
     }
 
     const cursorLimit = 2000; // Maximum number of files to fetch per request to GCS
@@ -48,7 +68,7 @@ router.post(/^\/files\/([a-zA-Z:/0-9._-]*)/, async function (req, res) {
             const filteredFiles = files
                 .map(file => {
                     logger.debug(`Processing file: ${file.name}`);
-                   return file.name;
+                    return file.name;
                 })
                 .filter(fileName => fileName.localeCompare(fullStart) >= 0 && fileName.localeCompare(fullEnd) <= 0);
 
@@ -60,10 +80,10 @@ router.post(/^\/files\/([a-zA-Z:/0-9._-]*)/, async function (req, res) {
             // Update the nextPageToken for the next iteration
             nextPageToken = query?.pageToken || null;
 
-        } while (nextPageToken && collectedFiles.length < limit);
+        } while (nextPageToken && collectedFiles.length < parsedLimit);
 
         // Trim the collected files to the requested limit
-        const paginatedFiles = collectedFiles.slice(0, limit);
+        const paginatedFiles = collectedFiles.slice(0, parsedLimit);
 
         logger.debug(`Returning ${paginatedFiles.length} files after pagination`);
 
@@ -73,10 +93,10 @@ router.post(/^\/files\/([a-zA-Z:/0-9._-]*)/, async function (req, res) {
             nextPageToken: nextPageToken || null, // Include the next page token if available
         };
 
-        res.status(200).json(response);
+        return res.status(200).json(response);
     } catch (err) {
         logger.error(err);
-        res.status(500).send(`Error retrieving files: ${err.message}`);
+        return res.status(500).send("Error retrieving files");
     }
 });
 
